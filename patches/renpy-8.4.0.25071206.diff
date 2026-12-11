@@ -1,0 +1,2920 @@
+--- a/renpy.py
++++ b/renpy.py
+@@ -43,6 +43,19 @@
+         The basename of the executable, with the extension removed.
+     """
+ 
++    # Vita: hold L while starting to run the short graphics and sound test.
++    try:
++        import tbmem
++        if tbmem.mini():
++            return "ux0:app/TINYBUNNY/mini"
++    except Exception:
++        pass
++
++    # Vita: the game data lives outside the VPK, in ux0:data/tinybunny.
++    for vita_candidate in ("ux0:tb", "ux0:data/tinybunny", "/data/tinybunny"):
++        if os.path.isdir(vita_candidate):
++            return vita_candidate
++
+     # A list of candidate game directory names.
+     candidates = [ name ]
+ 
+@@ -92,6 +105,29 @@
+     return None
+ 
+ 
++def vita_fixup():
++    """VitaSDK vitapath.normpath uses an undefined global _unicode."""
++    import os.path as osp
++    if not hasattr(osp, "_unicode"):
++        osp._unicode = str
++
++    # The frozen vitapath mixes str separators with bytes paths, so e.g.
++    # splitext(b"a.png") raises TypeError. pygame_sdl2.image.load() depends on it.
++    def accept_bytes(fn):
++        def wrapper(p):
++            if isinstance(p, bytes):
++                rv = fn(p.decode("utf-8", "surrogateescape"))
++                if isinstance(rv, tuple):
++                    return tuple(i.encode("utf-8", "surrogateescape") for i in rv)
++                return rv.encode("utf-8", "surrogateescape")
++            return fn(p)
++        return wrapper
++
++    if not getattr(osp, "_tb_bytes", False):
++        for name in ("splitext", "split", "basename", "dirname"):
++            setattr(osp, name, accept_bytes(getattr(osp, name)))
++        osp._tb_bytes = True
++
+ def path_to_saves(gamedir, save_directory=None): # type: (str, str|None) -> str
+     """
+     Given the path to a Ren'Py game directory, and the value of config.
+@@ -166,6 +202,12 @@
+         print("Saving to", rv)
+         return rv
+ 
++    # Vita: keep saves next to the game data (writable ux0:).
++    if getattr(renpy, "vita", False):
++        rv = os.path.join(gamedir, "saves")
++        print("Saving to", rv)
++        return rv
++
+     # No save directory given.
+     if not save_directory:
+         return os.path.join(gamedir, "saves")
+@@ -279,6 +321,17 @@
+ 
+ def main():
+ 
++    if sys.platform == "vita":
++        os.environ.setdefault("RENPY_RENDERER", "gles2")
++        os.environ.setdefault("RENPY_LESS_MEMORY", "1")
++        # Vita: no usable temp dir (log.py calls tempfile.gettempdir() before its
++        # try/except) and basedir is read-only -> give both a writable home.
++        os.environ.setdefault("TMPDIR", "ux0:tb")
++        os.environ.setdefault("TEMP", "ux0:tb")
++        os.environ.setdefault("TMP", "ux0:tb")
++        os.environ.setdefault("RENPY_LOG_BASE", "ux0:tb")
++        vita_fixup()
++
+     renpy_base = path_to_renpy_base()
+ 
+     sys.path.append(renpy_base)
+@@ -294,6 +347,13 @@
+         print("correctly, preserving the directory structure.", file=sys.stderr)
+         raise
+ 
++    # Native-crash diagnostics on Vita.
++    try:
++        import faulthandler
++        faulthandler.enable()
++    except Exception:
++        pass
++
+     # Set renpy.__main__ to this module.
+     renpy.__main__ = sys.modules[__name__] # type: ignore
+ 
+--- a/renpy/__init__.py
++++ b/renpy/__init__.py
+@@ -30,6 +30,16 @@
+ import types
+ import site
+ 
++# Python 3.11 (what VitaSDK ships) has no typing.override - it was added in
++# 3.12, and renpy.minstore does `from typing import ... override`. Without
++# this shim import_all dies at renpy/minstore.py:25. A no-op decorator is
++# semantically identical to typing.override for our purposes.
++import typing as _typing
++if not hasattr(_typing, "override"):
++    def _typing_override(f):  # type: ignore[misc]
++        return f
++    _typing.override = _typing_override  # type: ignore[attr-defined]
++
+ # Set up the hook for any renpy __init__ modules to import binary modules from
+ # a libexec directory if it available.
+ # This is relevant only for development RenPy itself, when compiled binaries
+@@ -157,6 +167,7 @@
+ android: bool = False
+ ios: bool = False
+ emscripten: bool = False
++vita: bool = False
+ 
+ # Should we enable experimental features and debugging?
+ experimental = "RENPY_EXPERIMENTAL" in os.environ
+@@ -171,6 +182,8 @@
+     macintosh = True
+ elif "ANDROID_PRIVATE" in os.environ:
+     android = True
++elif sys.platform == "vita":
++    vita = True
+ elif sys.platform == "emscripten" or "RENPY_EMSCRIPTEN" in os.environ:
+     emscripten = True
+ else:
+@@ -179,7 +192,7 @@
+ arch: str = os.environ.get("RENPY_PLATFORM", "unknown-unknown-unknown").rpartition("-")[2]
+ 
+ # A flag that's true if we're on a smartphone or tablet-like platform.
+-mobile: bool = android or ios or emscripten
++mobile: bool = android or ios or emscripten or vita
+ 
+ # A flag that's set to true if the game directory is bundled inside a mac app.
+ macapp: bool = False
+--- a/renpy/ast.py
++++ b/renpy/ast.py
+@@ -244,11 +244,11 @@
+                 return None
+ 
+ 
+-type NodeName = "str | tuple[Any, ...] | None"
+-type RollbackType = Literal["normal", "never", "force"]
++NodeName = "str | tuple[Any, ...] | None"
++RollbackType = Literal["normal", "never", "force"]
+ # Workaround that IntegerSlot accept only unsigned int.
+ # By using type alias SignedInt slot will fail 'type is int' check.
+-type SignedInt = int
++class SignedInt(int): pass  # NOT `int` itself: cslots metaclass routes only `v is int` to unsigned IntegerSlot; -500 must stay a generic Slot (stock uses PEP695 `type SignedInt = int`, needs py3.12)
+ 
+ 
+ class Node(Object):
+@@ -627,7 +627,7 @@
+         raise Exception("Sayer '%s' is not defined." % who)
+ 
+ 
+-type ImspecType = """
++ImspecType = """
+ tuple[tuple[str, ...], str | None, str | None, list[str], str | None, str | None, list[str]] |
+ tuple[tuple[str, ...], str | None, str | None, list[str], str | None, str | None] |
+ tuple[tuple[str, ...], list[str], str | None]
+--- a/renpy/atl.py
++++ b/renpy/atl.py
+@@ -363,6 +363,10 @@
+ compile_queue = []
+ 
+ 
++# True while the analysis of ATL blocks is being postponed.
++vita_lazy_analysis = False
++
++
+ def compile_all():
+     """
+     Called after the init phase is finished and transforms are compiled,
+@@ -548,6 +552,9 @@
+         # Only take the execution state if the contexts haven't changed in
+         # a way that would affect the execution of the ATL.
+ 
++        if t.atl.vita_unanalyzed is not None:
++            t.atl.vita_analyze()
++
+         if t.atl.constant != GLOBAL_CONST:
+             block = self.get_block()
+             if block is None:
+@@ -703,6 +710,9 @@
+         properties.
+         """
+ 
++        if self.atl.vita_unanalyzed is not None:
++            self.atl.vita_analyze()
++
+         constant = self.atl.constant == GLOBAL_CONST
+ 
+         if not constant:
+@@ -912,6 +922,11 @@
+     # and use this value for all ATLTransform that use us as an atl.
+     compiled_block = None
+ 
++    # On the Vita, a tuple containing the parameters, if this still has to be
++    # analyzed. That is done when it is first used, as analyzing the whole game
++    # takes a lot of time and memory.
++    vita_unanalyzed = None
++
+     def __init__(self, loc, statements, animation):
+         super(RawBlock, self).__init__(loc)
+ 
+@@ -931,7 +946,16 @@
+         for i in self.statements:
+             i.predict(ctx)
+ 
++    def vita_analyze(self):
++        unanalyzed = self.vita_unanalyzed
++        self.vita_unanalyzed = None
++        self.analyze(unanalyzed[0])
++
+     def analyze(self, parameters=None):
++        if vita_lazy_analysis:
++            self.vita_unanalyzed = (parameters,)
++            return
++
+         analysis = Analysis(None)
+ 
+         # Apply the passed parameters to take into account
+--- a/renpy/audio/audio.py
++++ b/renpy/audio/audio.py
+@@ -565,6 +565,8 @@
+                 if (end >= 0) and ((end - start) <= 0) and self.queue:
+                     continue
+ 
++                vita_t0 = time.time()
++
+                 if isinstance(topq.filename, AudioData):
+                     topf = io.BytesIO(topq.filename.data)
+                 else:
+@@ -607,6 +609,9 @@
+                         audio_filter=topq.audio_filter,
+                     )  # type:ignore
+ 
++                if renpy.vita:
++                    vita_audio_log("%s: started %s in %.2fs", self.name, topq.filename, time.time() - vita_t0)
++
+                 self.playing = True
+                 self.synchro_start = False
+ 
+@@ -1091,11 +1096,23 @@
+         if "RENPY_SOUND_BUFSIZE" in os.environ:
+             bufsize = int(os.environ["RENPY_SOUND_BUFSIZE"])
+ 
++        if renpy.vita:
++            # The game calls pygame.init(), which opens SDL2_mixer. The Vita has
++            # a single output device, so release it before opening our own.
++            try:
++                import pygame_sdl2.mixer
++                pygame_sdl2.mixer.quit()
++            except Exception:
++                renpy.display.log.write("Could not close SDL2_mixer.")
++                renpy.display.log.exception()
++
+         try:
+             renpysound.init(
+                 renpy.config.sound_sample_rate, 2, bufsize, False, renpy.config.equal_mono, renpy.config.linear_fades
+             )
+             pcm_ok = True
++            if renpy.vita:
++                renpy.display.log.write("Audio init ok.")
+         except Exception:
+             renpy.display.log.write("Audio and video init failed. Proceeding anyway.")
+             renpy.display.log.exception()
+@@ -1183,6 +1200,18 @@
+ old_emphasized = False
+ 
+ 
++vita_audio_lines = 0
++vita_last_pass = None
++
++
++def vita_audio_log(s, *args):
++    global vita_audio_lines
++
++    if vita_audio_lines < 150:
++        vita_audio_lines += 1
++        renpy.display.log.write("AUDIO " + s, *args)
++
++
+ def periodic_pass():
+     """
+     The periodic sound callback. This is called at around 20hz, and is
+@@ -1197,6 +1226,15 @@
+     if not pcm_ok:
+         return False
+ 
++    if renpy.vita:
++        global vita_last_pass
++        now = time.time()
++
++        if vita_last_pass is not None and now - vita_last_pass > 0.5:
++            vita_audio_log("no periodic pass for %.2fs", now - vita_last_pass)
++
++        vita_last_pass = now
++
+     try:
+         if renpy.game.preferences.mono_audio:
+             channel_count = 1
+--- a/renpy/bootstrap.py
++++ b/renpy/bootstrap.py
+@@ -420,9 +420,18 @@
+ 
+         # Prevent subprocess from throwing errors while trying to run it's
+         # __del__ method during shutdown.
+-        if not renpy.emscripten:
++        if not (renpy.emscripten or renpy.vita):
+             subprocess.Popen.__del__ = popen_del  # type: ignore
+ 
++        if renpy.vita:
++            try:
++                renpy.display.log.write("Vita: exit.")
++                renpy.log.vita_flush()
++                import tbmem
++                tbmem.exit()
++            except ImportError:
++                pass
++
+         if renpy.android:
+             from jnius import autoclass  # type: ignore
+ 
+--- a/renpy/common/00layeredimage_ren.py
++++ b/renpy/common/00layeredimage_ren.py
+@@ -17,7 +17,7 @@
+ from renpy.display.transform import ATLTransform
+ from store import Transform, ConditionSwitch, Fixed, Null, config, Text, eval, At
+ 
+-type Imageable = RawBlock | str | None
++Imageable = RawBlock | str | None
+ 
+ ATL_PROPERTIES = frozenset(renpy.atl.PROPERTIES)
+ 
+--- a/renpy/config.py
++++ b/renpy/config.py
+@@ -569,7 +569,7 @@
+ tts_voice_channels = ["voice"]
+ 
+ # The number of copies of each screen to keep in the screen cache.
+-screen_cache_size = 4
++screen_cache_size = 2
+ 
+ # A callback that adjusts the physical size of the screen.
+ adjust_view_size = None
+@@ -1452,7 +1452,7 @@
+ drag_group_add_top = True
+ 
+ # Should loading of tl scripts be deferred?
+-defer_tl_scripts = False
++defer_tl_scripts = True
+ 
+ # Should transitions take placement from child displayables?
+ transitions_use_child_placement = True
+--- a/renpy/display/controller.py
++++ b/renpy/display/controller.py
+@@ -60,7 +60,7 @@
+     Initialize gamepad support.
+     """
+ 
+-    if not renpy.game.preferences.pad_enabled:
++    if not renpy.vita or not renpy.game.preferences.pad_enabled:
+         return
+ 
+     try:
+--- a/renpy/display/core.py
++++ b/renpy/display/core.py
+@@ -74,7 +74,7 @@
+     pygame.KEYUP,
+     pygame.TEXTEDITING,
+     pygame.TEXTINPUT,
+-    pygame.KEYMAPCHANGED,
++    # pygame.KEYMAPCHANGED,  # Not in pygame_sdl2/vita.
+     pygame.MOUSEMOTION,
+     pygame.MOUSEBUTTONDOWN,
+     pygame.MOUSEBUTTONUP,
+@@ -591,6 +591,14 @@
+ initial_maximum_framerate = 0.0
+ 
+ 
++def vita_frame():
++    try:
++        import tbprof
++        tbprof.frame()
++    except Exception:
++        pass
++
++
+ class Interface(object):
+     """
+     This represents the user interface that interacts with the user.
+@@ -997,6 +1005,8 @@
+         if gc.garbage:
+             del gc.garbage[:]
+ 
++        renpy.main.log_clock("Interface: before start and gc")
++
+         # Kill off the presplash.
+         renpy.display.presplash.end()
+ 
+@@ -1005,6 +1015,7 @@
+         pygame.display.hint("SDL_AUDIO_DEVICE_APP_NAME", (renpy.config.name or "Ren'Py Game").encode("utf-8"))
+ 
+         renpy.audio.audio.init()
++        renpy.main.log_clock("Interface: audio")
+ 
+         # Initialize pygame.
+         try:
+@@ -1014,6 +1025,7 @@
+             pass
+ 
+         self.post_init()
++        renpy.main.log_clock("Interface: post_init")
+ 
+         renpy.display.emulator.init_emulator()
+ 
+@@ -1130,6 +1142,9 @@
+             print("Hid presplash.")
+ 
+     def set_screensaver(self):
++        if renpy.vita:
++            return
++
+         new_screensaver = renpy.config.allow_screensaver
+ 
+         if renpy.game.preferences.afm_enable:
+@@ -1144,6 +1159,9 @@
+         This is called to set up the window icon.
+         """
+ 
++        if renpy.vita:
++            return
++
+         # Window icon.
+         icon = renpy.config.window_icon
+ 
+@@ -1200,7 +1218,7 @@
+ 
+         renpy.config.renderer = renderer
+ 
+-        if renpy.android or renpy.ios or renpy.emscripten:
++        if renpy.android or renpy.ios or renpy.emscripten or renpy.vita:
+             renderers = ["gles2"]
+         elif renpy.windows:
+             renderers = ["gl2", "angle2", "gles2"]
+@@ -1215,7 +1233,7 @@
+             renderer = "auto"
+ 
+         # Software renderer is the last hope for PC .
+-        if not (renpy.android or renpy.ios or renpy.emscripten):
++        if not (renpy.android or renpy.ios or renpy.emscripten or renpy.vita):
+             renderers = renderers + ["sw"]
+ 
+         if renderer in renderers:
+@@ -1383,6 +1401,9 @@
+         if draw:
+             renpy.display.draw.draw_screen(surftree)
+ 
++            if renpy.vita:
++                vita_frame()
++
+         if renpy.emscripten:
+             emscripten.sleep(0)
+ 
+@@ -1425,7 +1446,7 @@
+         if not self.started:
+             return
+ 
+-        if background and not renpy.emscripten:
++        if background and not (renpy.emscripten or renpy.vita):
+             self.bgscreenshot_event.clear()
+             self.bgscreenshot_needed = True
+ 
+@@ -2565,11 +2586,27 @@
+         renpy.plog(1, "computed scene")
+ 
+         # If necessary, load all images here.
+-        for w in scene.values():
++        if renpy.vita and renpy.display.draw is not None:
++            # Collect them first, so they can be loaded in parallel.
++            images = []
++            renpy.display.predict.image = images.append
++
+             try:
+-                renpy.display.predict.displayable(w)
+-            except Exception:
+-                pass
++                for w in scene.values():
++                    try:
++                        renpy.display.predict.displayable(w)
++                    except Exception:
++                        pass
++            finally:
++                renpy.display.predict.image = renpy.display.im.cache.get_texture
++
++            renpy.display.im.cache.vita_load_images(images)
++        else:
++            for w in scene.values():
++                try:
++                    renpy.display.predict.displayable(w)
++                except Exception:
++                    pass
+ 
+         renpy.plog(1, "final predict")
+ 
+@@ -3042,12 +3079,34 @@
+                         needs_redraw or (_redraw_in < 0.2) or (_timeout_in < 0.2) or renpy.display.video.playing()
+                     )
+ 
++                    if renpy.vita:
++                        expensive = False
++
+                     if self.force_prediction:
+                         expensive = True
+                         can_block = True
+ 
+                     self.idle_frame(expensive)
+ 
++                if renpy.vita and self.prediction_coroutine:
++                    # An animated scene is never idle here, so make sure that
++                    # some prediction takes place each frame. The images are
++                    # loaded by the preload thread.
++                    slice_end = get_time() + 0.004
++
++                    while get_time() < slice_end:
++                        try:
++                            result = self.prediction_coroutine.send(False)
++                        except (ValueError, StopIteration):
++                            result = None
++
++                        if result is None:
++                            self.prediction_coroutine = None
++                            break
++
++                        if result is False:
++                            break
++
+                 if needs_redraw or (not can_block) or self.mouse_move or renpy.display.video.playing():
+                     renpy.plog(1, "pre peek")
+                     ev = self.event_poll()
+@@ -3143,18 +3202,18 @@
+                 elif ev.type == pygame.TEXTINPUT:
+                     self.text_editing = None
+ 
+-                elif ev.type == pygame.KEYMAPCHANGED:
+-                    # Clear the mods when the keymap is changed, such as when
+-                    # an IME is selected. This fixes a problem on Windows 10 where
+-                    # super+space won't unset super.
+-
+-                    # This only happens when the GUI key is down, as shift can
+-                    # also change the keymap.
+-
+-                    if pygame.key.get_mods() & pygame.KMOD_GUI:
+-                        pygame.key.set_mods(pygame.key.get_mods() & (pygame.KMOD_NUM | pygame.KMOD_CAPS))
+-
+-                    continue
++                # elif ev.type == pygame.KEYMAPCHANGED:  # Not in pygame_sdl2/vita.
++                #     # Clear the mods when the keymap is changed, such as when
++                #     # an IME is selected. This fixes a problem on Windows 10 where
++                #     # super+space won't unset super.
++                #
++                #     # This only happens when the GUI key is down, as shift can
++                #     # also change the keymap.
++                #
++                #     if pygame.key.get_mods() & pygame.KMOD_GUI:
++                #         pygame.key.set_mods(pygame.key.get_mods() & (pygame.KMOD_NUM | pygame.KMOD_CAPS))
++                #
++                #     continue
+ 
+                 elif self.text_editing and ev.type in [pygame.KEYDOWN, pygame.KEYUP]:
+                     continue
+--- a/renpy/display/im.py
++++ b/renpy/display/im.py
+@@ -41,7 +41,7 @@
+ 
+ # This is an entry in the image cache.
+ class CacheEntry(object):
+-    def __init__(self, what, surf, bounds):
++    def __init__(self, what, surf, bounds, surf_size=None):
+         # The object that is being cached (which needs to be
+         # hashable and comparable).
+         self.what = what
+@@ -51,7 +51,10 @@
+         self.surf = surf
+ 
+         # The sizes of surf.
+-        self.width, self.height = surf.get_size()
++        self.width, self.height = surf_size or surf.get_size()
++
++        # The number of bytes per pixel.
++        self.bpp = 4
+ 
+         # The texture corresponding to the visible area of the cached object.
+         # This may be None if no texture has been loaded.
+@@ -64,6 +67,10 @@
+         self.time = 0
+ 
+     def size(self):
++        if renpy.vita:
++            # There are no mipmaps on the Vita.
++            return int(self.bounds[2] * self.bounds[3] * self.bpp / 4)
++
+         if renpy.config.cache_surfaces:
+             multiplier = 2.34  # 1 for the texture, 1 for the surface, .34 for mipmaps.
+         else:
+@@ -75,6 +82,18 @@
+ # This is the singleton image cache.
+ 
+ 
++def vita_free_memory():
++    """
++    The free memory the graphics driver can use, in megabytes.
++    """
++
++    try:
++        import tbmem
++        return tbmem.info()[2] / 1048576.0
++    except Exception:
++        return 1024.0
++
++
+ class Cache(object):
+     def __init__(self):
+         # The current arbitrary time. (Increments by one for each
+@@ -167,12 +186,15 @@
+         by the game-maker.
+         """
+ 
+-        if renpy.config.image_cache_size is not None:
+-            self.cache_limit = (
+-                2 * renpy.config.image_cache_size * renpy.config.screen_width * renpy.config.screen_height
+-            )
++        if not renpy.vita:
++            if renpy.config.image_cache_size is not None:
++                self.cache_limit = (
++                    2 * renpy.config.image_cache_size * renpy.config.screen_width * renpy.config.screen_height
++                )
++            else:
++                self.cache_limit = int(renpy.config.image_cache_size_mb * 1024 * 1024 // 4)
+         else:
+-            self.cache_limit = int(renpy.config.image_cache_size_mb * 1024 * 1024 // 4)
++            self.cache_limit = int(80 * 1024 * 1024 // 4)  # Vita has little RAM; pick a sane limit.
+ 
+     def quit(self):  # @ReservedAssignment
+         if not self.preload_thread:
+@@ -305,6 +327,32 @@
+             if ce.surf is None:
+                 ce = None
+ 
++        if ce is None and renpy.vita and texture and renpy.display.draw is not None:
++            ce = self.vita_packed(image)
++
++            if ce is not None:
++                ce.time = self.time
++
++                with self.lock:
++                    old_ce = self.cache.get(image, None)
++
++                    self.cache[image] = ce
++                    self.cache_size += ce.size()
++
++                    if old_ce is not None:
++                        self.cache_size -= old_ce.size()
++
++                if predict:
++                    return None
++
++                while renpy.display.draw.ready_one_texture():
++                    pass
++
++                if render:
++                    return make_render(ce)
++                else:
++                    return ce.texture
++
+         # Otherwise, we load the image ourselves.
+         if ce is None:
+             if not predict:
+@@ -356,6 +404,10 @@
+ 
+         if texture:
+             if ce.texture is None:
++                if renpy.vita and not predict and vita_free_memory() < 16.0:
++                    self.cleanout()
++
++
+                 texsurf = ce.surf
+ 
+                 if ce.bounds != (0, 0, ce.width, ce.height):
+@@ -380,7 +432,7 @@
+         else:
+             rv = ce.surf
+ 
+-        if not renpy.config.cache_surfaces:
++        if not renpy.config.cache_surfaces or renpy.vita:
+             if ce.surf is not None:
+                 renpy.display.draw.mutated_surface(ce.surf)
+ 
+@@ -415,8 +467,18 @@
+         bigger and we don't want to continue preloading.
+         """
+ 
++        cache_limit = self.cache_limit
++
++        if renpy.vita:
++            # The graphics driver crashes when it runs out of memory, so give up
++            # some images if there isn't much left.
++            missing = 24.0 - vita_free_memory()
++
++            if missing > 0:
++                cache_limit = min(cache_limit, self.get_total_size() - int(missing * 1024 * 1024 // 4))
++
+         # If we're within the limit, return.
+-        if self.get_total_size() <= self.cache_limit:
++        if self.get_total_size() <= cache_limit:
+             return True
+ 
+         # If we're outside the cache limit, we need to go and start
+@@ -435,7 +497,7 @@
+             self.kill(ce)
+ 
+             # If we're in the limit, we're done.
+-            if self.get_total_size() <= self.cache_limit:
++            if self.get_total_size() <= cache_limit:
+                 break
+ 
+         return True
+@@ -546,6 +608,156 @@
+ 
+         self.cleanout()
+ 
++    def vita_worker(self):
++        while True:
++            image = self.vita_queue.get()
++
++            try:
++                # Don't let too many decoded images pile up.
++                while renpy.display.draw.vita_queue_length() > 8:
++                    time.sleep(0.002)
++
++                if vita_free_memory() < 16.0:
++                    self.cleanout()
++
++                self.preload_texture(image)
++            except Exception as e:
++                # The main thread will load it again, and report the error.
++                if self.vita_errors < 20:
++                    self.vita_errors += 1
++                    renpy.display.log.write("Decoder thread: %r: %r", image, e)
++
++            with self.vita_lock:
++                self.vita_pending -= 1
++
++            self.vita_event.set()
++
++    def vita_load_images(self, images):
++        """
++        Loads all of `images` using two threads, as the Vita has three cores.
++        """
++
++        todo = []
++        seen = set()
++
++        for i in images:
++            if i in seen or not i.cache:
++                continue
++
++            seen.add(i)
++
++            ce = self.cache.get(i, None)
++
++            if ce is not None and ce.texture is not None:
++                ce.time = self.time
++            else:
++                todo.append(i)
++
++        if not todo:
++            return
++
++        if self.vita_queue is None:
++            import queue
++
++            self.vita_queue = queue.SimpleQueue()
++            self.vita_lock = threading.Lock()
++            self.vita_event = threading.Event()
++            self.vita_pending = 0
++
++            old = threading.stack_size(1024 * 1024)
++
++            for i in range(2):
++                t = threading.Thread(target=self.vita_worker, name="decoder%d" % i)
++                t.daemon = True
++                t.start()
++
++            threading.stack_size(old)
++
++        # What will be needed later can wait.
++        self.preloads = []
++
++        with self.vita_lock:
++            self.vita_pending += len(todo)
++
++        for i in todo:
++            self.vita_queue.put(i)
++
++        while True:
++            while renpy.display.draw.ready_one_texture():
++                pass
++
++            if self.vita_pending <= 0:
++                break
++
++            self.vita_event.wait(0.02)
++            self.vita_event.clear()
++
++    vita_queue = None
++    vita_errors = 0
++
++    def vita_find(self, filename):
++        """
++        Returns the index entry of `filename`, or None. This has to find the
++        same file renpy.loader.load would.
++        """
++
++        index = renpy.loader.vita_pack()
++
++        if not index:
++            return None
++
++        loader = renpy.loader
++
++        for p in loader.get_prefixes(directory="images"):
++            name = (p + filename).replace("//", "/").lstrip("/")
++            name = loader.lower_map.get(loader.unicodedata.normalize("NFC", name.lower()), name)
++
++            if loader.vita_path(name) is not None:
++                return index.get(name, None)
++
++        return None
++
++    def vita_packed(self, image):
++        """
++        Returns a CacheEntry for a packed image, or None if it isn't packed.
++        """
++
++        if type(image) is not Image or image.is_svg or image.mipmap:
++            return None
++
++        if image.get_oversample() != 1:
++            return None
++
++        entry = self.vita_find(image.filename)
++
++        if entry is None:
++            return None
++
++        pack, offset, size, width, height, x, y, w, h, bpp, raw_size = entry
++
++        if (x, y, w, h) != (0, 0, width, height) and not (
++            renpy.config.optimize_texture_bounds and image.optimize_bounds
++        ):
++            return None
++
++        try:
++            data = renpy.loader.vita_pack_read(entry)
++            texture = renpy.display.draw.vita_load(data, w, h, bpp)
++        except MemoryError:
++            raise
++        except Exception as e:
++            if self.vita_errors < 20:
++                self.vita_errors += 1
++                renpy.display.log.write("Packed image %r: %r", image.filename, e)
++
++            return None
++
++        ce = CacheEntry(image, None, (x, y, w, h), (width, height))
++        ce.texture = texture
++        ce.bpp = bpp
++
++        return ce
++
+     def add_load_log(self, filename):
+         if not renpy.config.developer:
+             return
+--- a/renpy/display/layout.py
++++ b/renpy/display/layout.py
+@@ -2365,7 +2365,10 @@
+         w, h = cr.get_size()
+ 
+         mr = renpy.display.render.Render(w, h)
+-        mr.add_property("color_mask", (False, False, False, True))
++        if not renpy.vita:
++            # The mask shader only uses the alpha channel, so this is just an
++            # optimization, and alpha-only writes are suspect on the Vita.
++            mr.add_property("color_mask", (False, False, False, True))
+         mr.place(self.mask, main=False)
+ 
+         rv = renpy.display.render.Render(w, h)
+--- a/renpy/display/particle.py
++++ b/renpy/display/particle.py
+@@ -401,7 +401,12 @@
+ 
+     __version__ = 1
+ 
+-    nosave = ["particles"]
++    nosave = ["particles", "vita_snow", "vita_last"]
++
++    # The VitaSnow object, None if it hasn't been created, or False if this
++    # can't be drawn that way.
++    vita_snow = None
++    vita_last = 0.0
+ 
+     def after_upgrade(self, version):
+         if version < 1:
+@@ -475,7 +480,71 @@
+     def predict_callback(self):
+         return self.factory.predict()
+ 
++    def vita_render(self, w, h, st, at):
++        """
++        Draws a SnowBlossom as a single mesh. Returns None if that's not possible.
++        """
++
++        f = self.factory
++
++        if self.vita_snow is None:
++            self.vita_snow = False
++
++            if type(f) is SnowBlossomFactory and f.distribution is linear and f.count > 0:
++                from renpy.gl2.gl2mesh2 import VitaSnow
++
++                def pair(n):
++                    return n if isinstance(n, tuple) else (n, n)
++
++                self.vita_snow = VitaSnow(
++                    f.count,
++                    pair(f.xspeed),
++                    pair(f.yspeed),
++                    f.border,
++                    f.fast,
++                    f.rotate,
++                    list(f.starts),
++                    renpy.config.screen_width,
++                    renpy.config.screen_height,
++                )
++                self.vita_last = None
++
++        if not self.vita_snow:
++            return None
++
++        if self.sm.animation:
++            st = at
++
++        cr = render(f.image, w, h, st, at)
++
++        if not cr.children:
++            return None
++
++        reset = (self.vita_last is None) or (st < self.vita_last)
++        self.vita_last = st
++
++        mesh = self.vita_snow.mesh(st, reset, cr.width, cr.height)
++
++        rv = renpy.display.render.Render(w, h)
++
++        if mesh is not None:
++            mr = renpy.display.render.Render(w, h)
++            mr.mesh = mesh
++            mr.add_shader("renpy.texture")
++            mr.blit(cr, (0, 0), focus=False, main=False)
++            rv.blit(mr, (0, 0), focus=False, main=False)
++
++        renpy.display.render.redraw(self, 0)
++
++        return rv
++
+     def render(self, w, h, st, at):
++        if renpy.vita:
++            rv = self.vita_render(w, h, st, at)
++
++            if rv is not None:
++                return rv
++
+         return renpy.display.render.render(self.sm, w, h, st, at)
+ 
+     def visit(self):
+--- a/renpy/display/pgrender.py
++++ b/renpy/display/pgrender.py
+@@ -162,6 +162,9 @@
+ }
+ 
+ 
++from pygame_sdl2.rwobject import RWopsIO  # noqa
++
++
+ def load_image(f, filename, size=None):
+     """
+     `f`
+@@ -176,6 +179,11 @@
+ 
+     _basename, _dot, ext = filename.rpartition(".")
+ 
++    if renpy.vita:
++        # SDL would read the file 1 kilobyte at a time.
++        data = f.read()
++        f = RWopsIO.from_buffer(data, name=filename)
++
+     try:
+         if ext.lower() in safe_formats:
+             surf = pygame.image.load(f, renpy.exports.fsencode(filename), size=size)
+--- a/renpy/display/screen.py
++++ b/renpy/display/screen.py
+@@ -1032,10 +1032,17 @@
+                 continue
+ 
+             s.ast.unprepare_screen()
+-            s.ast.prepare_screen()
++
++            # On the Vita, preparing them all takes 10 seconds, so each screen
++            # is prepared when it is first used.
++            if not renpy.vita:
++                s.ast.prepare_screen()
+ 
+         # Compile ATL in screens.
+-        renpy.atl.compile_all()
++        if renpy.vita:
++            renpy.atl.compile_queue = []
++        else:
++            renpy.atl.compile_all()
+ 
+         prepared = True
+ 
+--- a/renpy/gl2/gl2draw.pyx
++++ b/renpy/gl2/gl2draw.pyx
+@@ -85,6 +85,50 @@
+ 
+ 
+ 
++# --- PS Vita -----------------------------------------------------------------
++
++vita_nofbo_flag = None
++vita_frames = 0
++
++def vita_nofbo():
++    """
++    True if ux0:tb/nofbo.txt exists. Textures are then prepared in the back
++    buffer rather than in a framebuffer object.
++    """
++
++    global vita_nofbo_flag
++
++    if vita_nofbo_flag is None:
++        vita_nofbo_flag = bool(renpy.vita) and os.path.exists("ux0:tb/nofbo.txt")
++
++    return vita_nofbo_flag
++
++def vita_fbo_check(name):
++    if not renpy.vita:
++        return
++
++    cdef GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER)
++    cdef GLenum error = glGetError()
++
++    renpy.display.log.write("Vita: %s fbo %s, error %s", name,
++        "complete" if status == GL_FRAMEBUFFER_COMPLETE else "INCOMPLETE " + hex(status), hex(error))
++
++def vita_frame_check(w, h):
++    global vita_frames
++
++    if not renpy.vita or vita_frames >= 5:
++        return
++
++    vita_frames += 1
++
++    cdef GLenum error = glGetError()
++    cdef unsigned char pixel[4]
++    glReadPixels(int(w) // 2, int(h) // 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel)
++
++    renpy.display.log.write("Vita: frame %d drawn, error %s, center pixel %d,%d,%d,%d", vita_frames, hex(error),
++        pixel[0], pixel[1], pixel[2], pixel[3])
++
++
+ cdef class GL2Draw:
+ 
+     def __init__(self, name):
+@@ -197,8 +241,13 @@
+ 
+         renpy.display.log.write("primary display bounds: %r", bounds)
+ 
+-        head_w = bounds[2] - 102
+-        head_h = bounds[3] - 102
++        # Vita port: the 102px subtraction reserves room for desktop window
++        # decorations. There are none on the Vita's fullscreen display, and the
++        # subtraction shrinks max_window_size to 780x442, which update_window()
++        # then uses to clamp the 960x544 window down. This engine is only ever
++        # built for the Vita, so drop the reservation entirely.
++        head_w = bounds[2]
++        head_h = bounds[3]
+ 
+         # Figure out the default window size.
+         bound_w = min(visible_w, head_w)
+@@ -279,14 +328,17 @@
+         pygame.display.gl_set_attribute(pygame.GL_BLUE_SIZE, 8)
+         pygame.display.gl_set_attribute(pygame.GL_ALPHA_SIZE, 8)
+ 
+-        if renpy.config.depth_size:
++        if renpy.vita:
++            pygame.display.gl_set_attribute(pygame.GL_DEPTH_SIZE, 16)
++        elif renpy.config.depth_size:
+             pygame.display.gl_set_attribute(pygame.GL_DEPTH_SIZE, renpy.config.depth_size)
+ 
+         pygame.display.gl_set_attribute(pygame.GL_SWAP_CONTROL, vsync)
+ 
+         if gles:
+             pygame.display.hint("SDL_OPENGL_ES_DRIVER", "1")
+-            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 3);
++            # The PVR driver on the Vita only has OpenGL ES 2.0.
++            pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 2 if renpy.vita else 3);
+             pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 0);
+             pygame.display.gl_set_attribute(pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_ES)
+         else:
+@@ -469,6 +521,10 @@
+ 
+         # Load uguu, and init GL.
+         renpy.uguu.gl.clear_missing_functions()
++
++        if renpy.vita:
++            renpy.display.log.write("Vita: GL context is %s", "current" if SDL_GL_GetCurrentContext() != NULL else "NOT current")
++
+         renpy.uguu.gl.load()
+         if renpy.uguu.gl.check_missing_functions(renpy.gl2.gl2functions.required_functions):
+             return False
+@@ -486,6 +542,10 @@
+         version = self.info["gpu_driver_version"] = version_string.decode("utf-8")
+         renpy.display.log.write(f"Version: {version!r}")
+ 
++        if renpy.vita:
++            extensions = <char *> glGetString(GL_EXTENSIONS)
++            renpy.display.log.write("Extensions: %s", extensions.decode("utf-8"))
++
+         self.display_info = renpy.display.get_info()
+         renpy.display.log.write(f"Display Info: {self.display_info}")
+ 
+@@ -774,6 +834,11 @@
+ 
+         width, height = renpy.config.max_texture_size
+ 
++        if renpy.vita:
++            # The default 4096x4096 color + depth buffers take 96 MB of GPU memory.
++            # 2048x1024 takes 12 MB, larger images are split into tiles.
++            width, height = 2048, 1024
++
+         width = max(self.virtual_size[0] + BORDER, self.drawable_size[0] + BORDER, width)
+         width = min(width, max_texture_size, max_renderbuffer_size)
+         height = max(self.virtual_size[1] + BORDER, self.drawable_size[1] + BORDER, height)
+@@ -782,11 +847,30 @@
+         if "RENPY_MAX_TEXTURE_SIZE" in os.environ:
+             width = height = int(os.environ["RENPY_MAX_TEXTURE_SIZE"])
+ 
++        if vita_nofbo():
++            # Draw into the back buffer instead, so nothing can be larger than it.
++            width = int(self.drawable_size[0])
++            height = int(self.drawable_size[1])
++
+         renpy.display.log.write("Maximum texture size: %dx%d", width, height)
+ 
+         self.texture_loader.max_texture_width = width
+         self.texture_loader.max_texture_height = height
+ 
++        cdef GLint alpha_bits = 0
++
++        if renpy.vita:
++            glGetIntegerv(GL_ALPHA_BITS, &alpha_bits)
++            renpy.display.log.write("Vita: fbo=%s, default fbo=%d, back buffer alpha bits=%d",
++                "off" if vita_nofbo() else "on", self.default_fbo, alpha_bits)
++
++        if vita_nofbo():
++            glDeleteFramebuffers(1, &self.fbo)
++            glDeleteFramebuffers(1, &self.fbo_1px)
++            self.fbo = self.default_fbo
++            self.fbo_1px = self.default_fbo
++            return
++
+         # Full-size fbo.
+         self.change_fbo(self.fbo)
+ 
+@@ -804,7 +888,7 @@
+             glBindRenderbuffer(GL_RENDERBUFFER, self.depth_renderbuffer)
+ 
+             if self.gles:
+-                if renpy.config.depth_size >= 24:
++                if renpy.config.depth_size >= 24 and not renpy.vita:
+                     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height)
+                 else:
+                     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, width, height)
+@@ -818,6 +902,8 @@
+                 GL_RENDERBUFFER,
+                 self.depth_renderbuffer)
+ 
++        vita_fbo_check("full size")
++
+         # 1px fbo.
+         self.change_fbo(self.fbo_1px)
+ 
+@@ -835,7 +921,7 @@
+             glBindRenderbuffer(GL_RENDERBUFFER, self.depth_renderbuffer_1px)
+ 
+             if self.gles:
+-                if renpy.config.depth_size >= 24:
++                if renpy.config.depth_size >= 24 and not renpy.vita:
+                     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, 1, 1)
+                 else:
+                     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, 1, 1)
+@@ -849,6 +935,8 @@
+                 GL_RENDERBUFFER,
+                 self.depth_renderbuffer_1px)
+ 
++        vita_fbo_check("1px")
++
+         glBindRenderbuffer(GL_RENDERBUFFER, default_renderbuffer)
+         self.change_fbo(self.default_fbo)
+ 
+@@ -857,6 +945,16 @@
+ 
+         self.change_fbo(self.default_fbo)
+ 
++        if vita_nofbo():
++            glDeleteRenderbuffers(1, &self.color_renderbuffer)
++            glDeleteRenderbuffers(1, &self.color_renderbuffer_1px)
++
++            if renpy.config.depth_size:
++                glDeleteRenderbuffers(1, &self.depth_renderbuffer)
++                glDeleteRenderbuffers(1, &self.depth_renderbuffer_1px)
++
++            return
++
+         # Full-size fbo.
+         glDeleteFramebuffers(1, &self.fbo)
+         glDeleteRenderbuffers(1, &self.color_renderbuffer)
+@@ -926,6 +1024,12 @@
+ 
+         return self.texture_loader.load_surface(surf, properties)
+ 
++    def vita_queue_length(self):
++        return self.texture_loader.vita_queue_length()
++
++    def vita_load(self, data, w, h, bpp):
++        return self.texture_loader.vita_load(data, w, h, bpp)
++
+     def ready_one_texture(self):
+         """
+         Call from the main thread to make a single texture ready.
+@@ -1041,6 +1145,7 @@
+         draw_render(surf, w, h, transform)
+ 
+         if flip:
++            vita_frame_check(w, h)
+             self.flip()
+             self.texture_loader.cleanup()
+ 
+@@ -1151,6 +1256,12 @@
+                 what.add_mipmap()
+             return what
+ 
++        if isinstance(what.cached_texture, Render):
++            # An image larger than the maximum texture size is a Render made of
++            # tiles. Flatten it, as a single texture is needed here.
++            self.load_all_textures(what.cached_texture)
++            what.cached_texture = self.texture_loader.render_to_texture(what.cached_texture, properties)
++
+         if what.cached_texture is not None:
+             if need_mipmap:
+                 what.cached_texture.add_mipmap()
+--- a/renpy/gl2/gl2mesh2.pyx
++++ b/renpy/gl2/gl2mesh2.pyx
+@@ -28,6 +28,171 @@
+ from renpy.gl2.gl2mesh cimport Mesh, AttributeLayout
+ from renpy.gl2.gl2mesh import SOLID_LAYOUT, TEXTURE_LAYOUT, TEXT_LAYOUT
+ 
++cdef unsigned int vita_seed = 2463534242
++
++cdef float vita_uniform(float a, float b) noexcept:
++    global vita_seed
++    vita_seed ^= vita_seed << 13
++    vita_seed ^= vita_seed >> 17
++    vita_seed ^= vita_seed << 5
++    return a + (b - a) * ((vita_seed & 0xffffff) / 16777216.0)
++
++
++cdef class VitaSnow:
++    """
++    The particles of a SnowBlossom. They are moved here, and drawn as a single
++    mesh, as a Python object and a draw call for each of them is too slow.
++    This follows SnowBlossomFactory and SnowBlossomParticle in particle.py.
++    """
++
++    cdef int count
++    cdef int active
++    cdef bint fast
++    cdef bint rotate
++    cdef float sw
++    cdef float sh
++    cdef float border
++    cdef float xs0
++    cdef float xs1
++    cdef float ys0
++    cdef float ys1
++    cdef list starts
++
++    # xstart, ystart, xspeed, yspeed, start time.
++    cdef double *data
++
++    def __cinit__(self):
++        self.data = NULL
++
++    def __init__(self, int count, xspeed, yspeed, float border, bint fast, bint rotate, list starts, float sw, float sh):
++        self.count = count
++        self.xs0, self.xs1 = xspeed
++        self.ys0, self.ys1 = yspeed
++        self.border = border
++        self.fast = fast
++        self.rotate = rotate
++        self.starts = starts
++        self.sw = sh if rotate else sw
++        self.sh = sw if rotate else sh
++        self.active = 0
++
++        if self.data != NULL:
++            free(self.data)
++
++        self.data = <double *> malloc((count + 1) * 5 * sizeof(double))
++
++    def __dealloc__(self):
++        if self.data != NULL:
++            free(self.data)
++
++    cdef void spawn(self, int i, double st, bint fast) noexcept:
++        cdef double *d = self.data + i * 5
++        cdef float xspeed = vita_uniform(self.xs0, self.xs1)
++        cdef float yspeed = vita_uniform(self.ys0, self.ys1)
++        cdef float xdist
++
++        if yspeed > -0.01 and yspeed < 0.01:
++            yspeed = 1
++
++        if fast:
++            d[0] = vita_uniform(0, self.sw)
++            d[1] = vita_uniform(-self.border, self.sh + self.border)
++        else:
++            xdist = xspeed * (2.0 * self.border + self.sh) / (yspeed if yspeed > 0 else -yspeed)
++            d[0] = vita_uniform(min(-xdist, 0), max(self.sw + xdist, self.sw))
++            d[1] = -self.border if yspeed > 0 else self.sh + self.border
++
++        d[2] = xspeed
++        d[3] = yspeed
++        d[4] = st
++
++    def mesh(self, double st, bint reset, float w, float h):
++        """
++        Moves the particles to time `st`, and returns a mesh that draws them
++        with a texture of size `w`, `h`, or None if there is nothing to draw.
++        """
++
++        cdef int i
++        cdef int p
++        cdef int t
++        cdef double *d
++        cdef double to
++        cdef float x
++        cdef float y
++        cdef float s
++
++        if reset:
++            self.active = 0
++
++        if self.active == 0 and self.fast and reset:
++            for i in range(self.count):
++                self.spawn(i, st, True)
++            self.active = self.count
++
++        elif self.active < self.count and st >= self.starts[self.active]:
++            self.spawn(self.active, st, False)
++            self.active += 1
++
++        if self.active == 0:
++            return None
++
++        cdef Mesh2 rv = Mesh2(TEXTURE_LAYOUT, self.active * 4, self.active * 2)
++
++        p = 0
++        t = 0
++
++        for i in range(self.active):
++            d = self.data + i * 5
++            to = st - d[4]
++            y = d[1] + to * d[3]
++
++            if y > self.sh + self.border or y < -self.border:
++                self.spawn(i, st, False)
++                to = 0
++                y = d[1]
++
++            x = <int> (d[0] + to * d[2])
++            y = <int> y
++
++            if self.rotate:
++                s = x
++                x = y
++                y = s
++
++            rv.point[p].x = x
++            rv.point[p].y = y
++            rv.point[p + 1].x = x + w
++            rv.point[p + 1].y = y
++            rv.point[p + 2].x = x + w
++            rv.point[p + 2].y = y + h
++            rv.point[p + 3].x = x
++            rv.point[p + 3].y = y + h
++
++            rv.attribute[p * 2] = 0
++            rv.attribute[p * 2 + 1] = 0
++            rv.attribute[p * 2 + 2] = 1
++            rv.attribute[p * 2 + 3] = 0
++            rv.attribute[p * 2 + 4] = 1
++            rv.attribute[p * 2 + 5] = 1
++            rv.attribute[p * 2 + 6] = 0
++            rv.attribute[p * 2 + 7] = 1
++
++            rv.triangle[t] = p
++            rv.triangle[t + 1] = p + 1
++            rv.triangle[t + 2] = p + 2
++            rv.triangle[t + 3] = p
++            rv.triangle[t + 4] = p + 2
++            rv.triangle[t + 5] = p + 3
++
++            p += 4
++            t += 6
++
++        rv.points = p
++        rv.triangles = t // 3
++
++        return rv
++
++
+ cdef class Mesh2(Mesh):
+ 
+     def __init__(Mesh2 self, AttributeLayout layout, int points, int triangles):
+--- a/renpy/gl2/gl2shadercache.py
++++ b/renpy/gl2/gl2shadercache.py
+@@ -24,6 +24,8 @@
+ import io
+ import os
+ 
++import time
++
+ import renpy
+ 
+ # A map from shader part name to ShaderPart
+@@ -293,6 +295,9 @@
+         # True if this is dirty, and should be saved to the cache.
+         self.dirty = False
+ 
++        # True while the list of shaders is being loaded.
++        self.loading = False
++
+     def get(self, partnames):
+         """
+         Gets a shader, creating it if necessary.
+@@ -376,6 +381,15 @@
+ 
+         self.dirty = True
+ 
++        if renpy.vita and not self.loading:
++            # Compiling a shader takes long enough to see, so remember to
++            # compile this one while the game starts the next time.
++            try:
++                with io.open(os.path.join(renpy.config.gamedir, self.filename), "a", encoding="utf-8") as f:
++                    f.write(" ".join(partnames) + "\n")
++            except Exception:
++                pass
++
+         return rv
+ 
+     def check(self, partnames):
+@@ -433,6 +447,32 @@
+         for which the parts exist, and for which compilation can succeed.
+         """
+ 
++        if renpy.vita:
++            start = time.time()
++
++            # The file is read first, as it can't be open twice.
++            try:
++                with io.open(os.path.join(renpy.config.gamedir, self.filename), encoding="utf-8") as f:
++                    lines = sorted({i.strip() for i in f})
++            except Exception:
++                return
++
++            self.loading = True
++
++            for l in lines:
++                partnames = tuple(l.split())
++
++                if partnames and self.check(partnames):
++                    try:
++                        self.get(partnames)
++                    except Exception:
++                        renpy.display.log.write("Precompiling shader {!r}:".format(partnames))
++                        renpy.display.log.exception()
++
++            self.loading = False
++            renpy.display.log.write("Compiled %d shaders in %.2fs.", len(lines), time.time() - start)
++            return
++
+         try:
+             with renpy.loader.load(self.filename) as f:
+                 for l in f:
+--- a/renpy/gl2/gl2texture.pyx
++++ b/renpy/gl2/gl2texture.pyx
+@@ -32,6 +32,7 @@
+ 
+ from libc.stdlib cimport malloc, free
+ from libc.string cimport memcpy
++from cpython.bytes cimport PyBytes_AsString, PyBytes_FromStringAndSize
+ 
+ import sys
+ import time
+@@ -58,6 +59,74 @@
+ 
+ ################################################################################
+ 
++# --- PS Vita -----------------------------------------------------------------
++# The PVR driver is OpenGL ES 2.0: no pixel unpack buffers and no
++# GL_UNPACK_ROW_LENGTH, so rows have to be tightly packed before the upload.
++
++cdef void vita_tex_image(SDL_Surface *s, int w, int h):
++    cdef int row = w * 4
++    cdef int y
++    cdef unsigned char *src = <unsigned char *> s.pixels
++    cdef unsigned char *buf
++
++    glPixelStorei(GL_UNPACK_ALIGNMENT, 4)
++
++    if s.pitch == row:
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, src)
++        return
++
++    buf = <unsigned char *> malloc(<size_t> row * h)
++
++    if buf != NULL:
++        for y in range(h):
++            memcpy(buf + y * row, src + y * s.pitch, row)
++
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf)
++        free(buf)
++
++    else:
++        # Not enough contiguous memory, upload row by row.
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL)
++
++        for y in range(h):
++            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y, w, 1, GL_RGBA, GL_UNSIGNED_BYTE, src + y * s.pitch)
++
++
++vita_gl_checks = 0
++
++def vita_gl_check(where):
++    """
++    Logs the first GL operations, and the GL errors they caused.
++    """
++
++    global vita_gl_checks
++
++    if not renpy.vita:
++        return
++
++    cdef GLenum error = glGetError()
++
++    # 0x500 comes from GL_TEXTURE_MAX_LEVEL, which is not in ES 2.0, and is harmless.
++    if error == GL_NO_ERROR or error == 0x500:
++        if vita_gl_checks >= 30:
++            return
++    elif vita_gl_checks >= 300:
++        return
++
++    vita_gl_checks += 1
++
++    memory = ""
++
++    try:
++        import tbmem
++        _arena, _used, user, cdram, phycont = tbmem.info()
++        memory = " | user=%.1fMB cdram=%.1fMB phycont=%.1fMB" % (user / 1048576.0, cdram / 1048576.0, phycont / 1048576.0)
++    except Exception:
++        pass
++
++    renpy.display.log.write("GL %s: %s%s", where, "OUT OF MEMORY" if error == GL_OUT_OF_MEMORY else hex(error), memory)
++
++
+ cdef class TextureLoader:
+ 
+     def __init__(TextureLoader self, GL2Draw draw):
+@@ -206,6 +275,68 @@
+ 
+         return rv
+ 
++    def vita_queue_length(self):
++        return len(self.texture_load_queue)
++
++    def vita_load_one(self, data, int w, int h, int bpp, bl, bt, br, bb):
++        rv = Texture((w, h), self)
++        rv.from_vita(data, bpp)
++
++        if bl or bt or br or bb:
++            rv.bl = bl
++            rv.bt = bt
++            rv.br = br
++            rv.bb = bb
++
++            pw = w - bl - br
++            ph = h - bt - bb
++
++            mesh = Mesh2.texture_rectangle(
++                0.0, 0.0, pw, ph,
++                1.0 * bl / w, 1.0 * bt / h, 1.0 - 1.0 * br / w, 1.0 - 1.0 * bb / h)
++
++            old_rv = rv
++            rv = GL2Model((pw, ph), mesh, ("renpy.texture",) )
++            rv.set_texture(0, old_rv)
++
++        return rv
++
++    def vita_load(self, bytes data, int w, int h, int bpp):
++        """
++        Creates a texture from `data`, which contains premultiplied pixels with
++        1 (luminance), 2 (luminance and alpha) or 4 (RGBA) bytes each. This is
++        split into tiles the same way load_surface does.
++        """
++
++        cdef const unsigned char *src = data
++        cdef unsigned char *dst
++        cdef int y, sx, sy, sw, sh
++
++        if (w <= self.max_texture_width) and (h <= self.max_texture_height):
++            return self.vita_load_one(data, w, h, bpp, 0, 0, 0, 0)
++
++        htiles = self.texture_axis(w, self.max_texture_width, 1)
++        vtiles = self.texture_axis(h, self.max_texture_height, 1)
++
++        rv = renpy.display.render.Render(w, h)
++
++        for ty, th, bt, bb in vtiles:
++            for tx, tw, bl, br in htiles:
++                sx = tx - bl
++                sy = ty - bt
++                sw = tw + bl + br
++                sh = th + bt + bb
++
++                tile = PyBytes_FromStringAndSize(NULL, sw * sh * bpp)
++                dst = <unsigned char *> PyBytes_AsString(tile)
++
++                for y in range(sh):
++                    memcpy(dst + y * sw * bpp, src + ((sy + y) * w + sx) * bpp, sw * bpp)
++
++                rv.blit(self.vita_load_one(tile, sw, sh, bpp, bl, bt, br, bb), (tx, ty))
++
++        return rv
++
+     def render_to_texture(self, what, properties):
+         """
+         Renders `what` to a texture.
+@@ -253,6 +384,31 @@
+ 
+         return False
+ 
++vita_pixel_logs = 12
++
++def vita_log_pixels(int tw, int th):
++    """
++    Logs a few pixels of the first textures that are rendered.
++    """
++
++    global vita_pixel_logs
++
++    cdef unsigned char p[4]
++
++    if (not renpy.vita) or (vita_pixel_logs <= 0):
++        return
++
++    vita_pixel_logs -= 1
++
++    l = [ ]
++
++    for i in (1, 3, 6, 9):
++        glReadPixels(tw * i // 12, th // 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, p)
++        l.append("%d,%d,%d,%d" % (p[0], p[1], p[2], p[3]))
++
++    renpy.display.log.write("Vita: rendered %dx%d, pixels %s", tw, th, " | ".join(l))
++
++
+ cdef class GLTexture(GL2Model):
+     """
+     This class represents an OpenGL texture that needs to be loaded by
+@@ -331,6 +487,68 @@
+     def get_number(GLTexture self):
+         return self.number if renpy.emscripten else None
+ 
++    def from_vita(GLTexture self, data, bpp):
++        """
++        Called to indicate this texture should be loaded from packed pixels.
++        """
++
++        self.surface = (data, bpp)
++        self.properties = { "mipmap" : False }
++
++        self.mesh = Mesh2.texture_rectangle(
++            0.0, 0.0, self.width, self.height,
++            0.0, 0.0, 1.0, 1.0,
++            )
++
++        self.loader.texture_load_queue.add(self)
++
++    def load_vita(GLTexture self):
++        cdef GLuint tex
++        cdef const unsigned char *pixels
++        cdef GLenum fmt
++        cdef int w = self.width
++        cdef int h = self.height
++
++        if self.loaded:
++            return
++
++        data, bpp = self.surface
++        pixels = <const unsigned char *> PyBytes_AsString(data)
++
++        if len(data) < w * h * bpp:
++            raise Exception("Not enough data for the texture.")
++
++        if bpp == 1:
++            fmt = GL_LUMINANCE
++        elif bpp == 2:
++            fmt = GL_LUMINANCE_ALPHA
++        else:
++            fmt = GL_RGBA
++
++        glGenTextures(1, &tex)
++        glActiveTexture(GL_TEXTURE0)
++        glBindTexture(GL_TEXTURE_2D, tex)
++
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
++
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
++        glTexImage2D(GL_TEXTURE_2D, 0, fmt, w, h, 0, fmt, GL_UNSIGNED_BYTE, <const void *> pixels)
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 4)
++
++        vita_gl_check("packed texture %dx%dx%d" % (w, h, bpp))
++
++        self.texture_width = w
++        self.texture_height = h
++        self.loader.total_texture_size += w * h * 4
++
++        self.number = tex
++        self.loader.allocated.add(self.number)
++        self.loaded = True
++        self.surface = None
++
+     def from_surface(GLTexture self, surface, properties):
+         """
+         Called to indicate this texture should be loaded from a surface.
+@@ -418,8 +636,11 @@
+ 
+         renpy.gl2.gl2draw.draw_render(what, tw, th, transform, invert_front_face=True)
+ 
++        vita_log_pixels(tw, th)
++
+         glBindTexture(GL_TEXTURE_2D, premultiplied)
+         glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, tw, th, 0)
++        vita_gl_check("render to texture %dx%d" % (tw, th))
+ 
+         self.mipmap_texture(premultiplied, tw, th, properties)
+ 
+@@ -477,7 +698,10 @@
+         # But it doesn't seem to work with ANGLE or emscripten, so we avoid using PBOs when
+         # angle is in use.
+ 
+-        if not renpy.emscripten and not draw.angle:
++        if renpy.vita:
++            vita_tex_image(s, self.width, self.height)
++
++        elif not renpy.emscripten and not draw.angle:
+ 
+             glGenBuffers(1, &pixel_buffer)
+             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixel_buffer)
+@@ -492,6 +716,8 @@
+             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, self.width, self.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, s.pixels)
+ 
+ 
++        vita_gl_check("texture upload %dx%d" % (self.width, self.height))
++
+         mesh = Mesh2.texture_rectangle(-1.0, -1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0)
+ 
+         # Set up the viewport.
+@@ -509,6 +735,7 @@
+         self.allocate_texture(premultiplied, self.width, self.height, self.properties)
+ 
+         glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, self.width, self.height, 0)
++        vita_gl_check("texture copy %dx%d" % (self.width, self.height))
+ 
+         self.mipmap_texture(premultiplied, self.width, self.height, self.properties)
+ 
+@@ -557,7 +784,10 @@
+         # But it doesn't seem to work with ANGLE or emscripten, so we avoid using PBOs when
+         # angle is in use.
+ 
+-        if not renpy.emscripten and not draw.angle:
++        if renpy.vita:
++            vita_tex_image(s, self.width, self.height)
++
++        elif not renpy.emscripten and not draw.angle:
+ 
+             glGenBuffers(1, &pixel_buffer)
+             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixel_buffer)
+@@ -697,7 +927,9 @@
+ 
+     def load(self):
+ 
+-        if self.properties.get("premultiplied", False):
++        if type(self.surface) is tuple:
++            self.load_vita()
++        elif self.properties.get("premultiplied", False):
+             self.load_gltexture_premultiplied()
+         else:
+             self.load_gltexture()
+--- a/renpy/loader.py
++++ b/renpy/loader.py
+@@ -241,12 +241,88 @@
+     game_files.clear()
+     lower_map.clear()
+ 
++    # Vita: a full cold walk of the game directory takes ~140s on device
++    # fs, so reuse a cached index when it validates. Falls back to a
++    # normal scan (which then rewrites the cache) on any problem.
++    if _load_index_cache():
++        for fn in remote_files:
++            lower_map[unicodedata.normalize("NFC", fn.lower())] = fn
++        return
++
+     for _dir, fn in listdirfiles():
+         lower_map[unicodedata.normalize("NFC", fn.lower())] = fn
+ 
+     for fn in remote_files:
+         lower_map[unicodedata.normalize("NFC", fn.lower())] = fn
+ 
++    _save_index_cache()
++
++
++def _index_cache_path():
++    return os.path.join(renpy.config.gamedir, "cache", "fileindex.rpyi")
++
++
++def _load_index_cache():
++    try:
++        from renpy.compat.pickle import loads
++
++        with open(_index_cache_path(), "rb") as f:
++            data = loads(f.read())
++
++        if data.get("version") != 1:
++            return False
++
++        gf = data["game_files"]
++        cf = data["common_files"]
++
++        checks = []
++        if gf:
++            checks.append(gf[0])
++            checks.append(gf[-1])
++        if cf:
++            checks.append(cf[0])
++            checks.append(cf[-1])
++
++        for dn, rf in checks:
++            if dn is None or rf in vita_pack():
++                continue
++            if not os.path.exists(os.path.join(dn, rf)):
++                return False
++
++        arc_files.extend(data["arc_files"])
++        common_files.extend(cf)
++        game_files.extend(gf)
++        loadable_cache.update(data["loadable_cache"])
++        lower_map.update(data["lower_map"])
++        return True
++
++    except Exception:
++        return False
++
++
++def _save_index_cache():
++    try:
++        from renpy.compat.pickle import dumps
++
++        dn = os.path.join(renpy.config.gamedir, "cache")
++        if not os.path.isdir(dn):
++            os.makedirs(dn)
++
++        data = {
++            "version": 1,
++            "arc_files": list(arc_files),
++            "common_files": list(common_files),
++            "game_files": list(game_files),
++            "loadable_cache": dict(loadable_cache),
++            "lower_map": dict(lower_map),
++        }
++
++        with open(_index_cache_path(), "wb") as f:
++            f.write(dumps(data))
++
++    except Exception:
++        pass
++
+ 
+ def index_archives():
+     """
+@@ -284,8 +360,24 @@
+         path = os.path.normpath(path)
+         elide = len(path) + 1
+ 
+-    for de in os.scandir(path):
+-        if de.is_dir():
++    # On the Vita, a few directories left over from an older install can't
++    # be listed - os.scandir() fails with EINVAL while stat() works. Skip
++    # them instead of aborting the whole file index; the path is printed
++    # so it shows up in TBdebug.txt.
++    try:
++        entries = list(os.scandir(path))
++    except OSError as e:
++        print("walkdir: cannot list {}: {}".format(path, e))
++        return
++
++    for de in entries:
++        try:
++            is_dir = de.is_dir()
++        except OSError as e:
++            print("walkdir: cannot stat {}: {}".format(de.path, e))
++            continue
++
++        if is_dir:
+             yield from walkdir(de.path, elide)
+         else:
+             yield de.path[elide:].replace("\\", "/")
+@@ -728,6 +820,118 @@
+     return False
+ 
+ 
++# The index of the packed images (a map from file name to a tuple), or None if
++# it hasn't been loaded.
++vita_pack_index = None
++
++
++def vita_pack():
++    """
++    Returns the index of the packed images. The images in it don't have to exist
++    as files.
++    """
++
++    global vita_pack_index
++
++    if vita_pack_index is None:
++        vita_pack_index = {}
++
++        if renpy.vita:
++            try:
++                import marshal
++
++                with open(renpy.config.gamedir + "/pack/index.bin", "rb") as f:
++                    version, data = marshal.loads(f.read())
++
++                if version == 1:
++                    vita_pack_index = data
++            except Exception as e:
++                renpy.display.log.write("No packed images: %r", e)
++
++            renpy.display.log.write("%d packed images.", len(vita_pack_index))
++
++    return vita_pack_index
++
++
++def vita_pack_read(entry):
++    import tbmem
++
++    return tbmem.pack_read("{}/pack/pack{:02d}.bin".format(renpy.config.gamedir, entry[0]), entry[1], entry[2], entry[10])
++
++
++def vita_load_from_pack(name):
++    """
++    Returns a packed image as a PNG file. This is only used when something needs
++    the pixels of the image, like im.Crop, as im.Cache makes textures directly.
++    """
++
++    entry = vita_pack().get(name, None)
++
++    if entry is None:
++        return None
++
++    import struct
++    import tbmem
++    import zlib
++
++    _pack, _offset, _size, width, height, x, y, w, h, bpp, _raw_size = entry
++    rows = tbmem.png_rows(vita_pack_read(entry), w, h, bpp, x, y, width, height)
++
++    def chunk(kind, data):
++        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(data, zlib.crc32(kind)))
++
++    return io.BytesIO(
++        b"\x89PNG\r\n\x1a\n"
++        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
++        + chunk(b"IDAT", zlib.compress(rows, 0))
++        + chunk(b"IEND", b"")
++    )
++
++
++if renpy.vita:
++    file_open_callbacks.append(vita_load_from_pack)
++
++
++def vita_scan_pack(add, seen):
++    for fn in vita_pack():
++        add(renpy.config.gamedir, fn, game_files, seen)
++
++
++if renpy.vita:
++    scandirfiles_callbacks.append(vita_scan_pack)
++
++
++# The number of indexed files, and a map from file name to directory.
++vita_paths = (0, {})
++
++
++def vita_path(path):
++    global vita_paths
++
++    count = len(game_files) + len(common_files)
++
++    if vita_paths[0] != count:
++        d = {}
++
++        for dn, fn in common_files:
++            if dn is not None:
++                d[fn] = dn
++
++        for dn, fn in game_files:
++            if dn is not None:
++                d[fn] = dn
++
++        vita_paths = (count, d)
++
++    dn = vita_paths[1].get(path, None)
++
++    # Saves and caches come and go, and the index doesn't notice.
++    if dn is None or path.startswith(("cache/", "saves/")):
++        return None
++
++    return dn + "/" + path
++
++
+ def transpath(path: str) -> str|None:
+     """
+     Translates `path` to a name that exists in one of the searched directories,
+@@ -737,6 +941,13 @@
+     path = path.lstrip("/")
+     path = lower_map.get(unicodedata.normalize("NFC", path.lower()), path)
+ 
++    if renpy.vita:
++        # The index already knows where the file is.
++        fn = vita_path(path)
++
++        if fn is not None:
++            return fn
++
+     for d in renpy.config.searchpath:
+         fn = os.path.join(renpy.config.basedir, d, path)
+ 
+--- a/renpy/log.py
++++ b/renpy/log.py
+@@ -164,6 +164,9 @@
+         Formats `s` with args, and writes it to the logfile.
+         """
+ 
++        if renpy.vita and isinstance(s, str) and s.startswith(vita_verbose) and not vita_debug():
++            return
++
+         if self.open():
+             if not isinstance(s, str):
+                 s = s.decode("latin-1")
+@@ -179,6 +182,10 @@
+ 
+             self.file.write(s)  # type: ignore
+ 
++            if vita_debug() and renpy.game.interface is not None:
++                # The profiler thread flushes it every second.
++                return
++
+             if self.flush:
+                 try:
+                     self.file.flush()  # type: ignore
+@@ -199,6 +206,34 @@
+ log_cache = {}
+ 
+ 
++# Messages that are only written when debugging.
++vita_verbose = ("AUDIO ", "TICK", "GL ", "Vita: ", "UGUU ")
++
++vita_debug_flag = None
++
++
++def vita_debug():
++    """
++    Returns true if ux0:tb/debug.txt exists. If it does, more is logged and the
++    profiler runs.
++    """
++
++    global vita_debug_flag
++
++    if vita_debug_flag is None:
++        vita_debug_flag = bool(renpy.vita) and os.path.exists("ux0:tb/debug.txt")
++
++    return vita_debug_flag
++
++
++def vita_flush():
++    for i in list(log_cache.values()):
++        try:
++            i.file.flush()
++        except Exception:
++            pass
++
++
+ def open(name, append=False, developer=False, flush=False):  # @ReservedAssignment
+     rv = log_cache.get(name, None)
+ 
+--- a/renpy/main.py
++++ b/renpy/main.py
+@@ -38,12 +38,20 @@
+ last_clock = time.time()
+ 
+ 
+-def log_clock(s):
++def log_clock(s, mem=True):
+     global last_clock
+     now = time.time()
+-    s = "{} took {:.0f} ms".format(s, 1000 * (now - last_clock))
++    s = "{} took {:.0f} ms{}".format(s, 1000 * (now - last_clock), (" | " + tb_mem()) if mem else "")
+ 
+     renpy.display.log.write(s)
++
++    if renpy.vita:
++        try:
++            import tbprof
++            tbprof.phase(s)
++        except Exception:
++            pass
++
+     if renpy.android and not renpy.config.log_to_stdout:
+         print(s)
+ 
+@@ -59,6 +67,17 @@
+     last_clock = time.time()
+ 
+ 
++def tb_mem():
++    """Vita memory snapshot: newlib heap used/total and free user/cdram pools, in MB."""
++    try:
++        import tbmem
++        arena, uord, user, cdram, phycont = tbmem.info()
++        return "heap=%.1f/%.1fMB user=%.1fMB cdram=%.1fMB" % (
++            uord / 1048576.0, arena / 1048576.0, user / 1048576.0, cdram / 1048576.0)
++    except Exception:
++        return "heap=n/a"
++
++
+ def run(restart):
+     """
+     This is called during a single run of the script. Restarting the script
+@@ -82,7 +101,8 @@
+         renpy.sl2.slast.save_cache()
+         log_clock("Save screen analysis")
+ 
+-        renpy.pyanalysis.save_cache()
++        if not renpy.vita:
++            renpy.pyanalysis.save_cache()
+         log_clock("Save pyanalysis")
+ 
+         renpy.game.script.save_bytecode()
+@@ -317,7 +337,20 @@
+     # Handle any file deletions or renamed that were deferred from a previous update.
+     renpy.update.deferred.init()
+ 
+-    gc.set_threshold(*renpy.config.gc_thresholds)
++    if renpy.vita:
++        try:
++            if renpy.log.vita_debug():
++                import tbprof
++                tbprof.start()
++        except Exception:
++            pass
++
++        # Full collections scan the whole growing script again and again, so
++        # only the young objects are collected until the game has loaded.
++        gc.unfreeze()
++        gc.set_threshold(100000, 20, 1000)
++    else:
++        gc.set_threshold(*renpy.config.gc_thresholds)
+ 
+     renpy.game.exception_info = "Before loading the script."
+ 
+@@ -373,7 +406,7 @@
+ 
+     load_build_info()
+ 
+-    log_clock("Early init")
++    log_clock("Early init", mem=False)
+ 
+     # Initialize the log.
+     game.log = renpy.python.RollbackLog()
+@@ -407,7 +440,7 @@
+     renpy.config.init_system_styles()
+     renpy.style.build_styles()  # @UndefinedVariable
+ 
+-    log_clock("Loading error handling")
++    log_clock("Loading error handling", mem=False)
+ 
+     # If recompiling everything, remove orphan .rpyc files.
+     # Otherwise, will fail in case orphan .rpyc have same
+@@ -498,9 +531,17 @@
+ 
+         renpy.game.exception_info = "While executing init code:"
+ 
++        last_init_file = None
++
+         for id_, (_prio, node) in enumerate(game.script.initcode):
+             renpy.game.initcode_ast_id = id_
+ 
++            # Log the file before executing it, so a crash inside it is visible.
++            if node.filename != last_init_file:
++                last_init_file = node.filename
++                if not renpy.vita:
++                    renpy.display.log.write("Init file: {} ({})".format(node.filename, tb_mem()))
++
+             node_start = time.time()
+ 
+             node.execute_init()
+@@ -512,6 +553,8 @@
+                     f" - Init at {node.filename}:{node.linenumber} took {1000 * node_duration:.0f} ms."
+                 )
+ 
++        renpy.display.log.write("Init code done. ({})".format(tb_mem()))
++
+         renpy.game.exception_info = "After initialization, but before game start."
+ 
+         # Check if we should simulate android.
+@@ -535,12 +578,23 @@
+ 
+         log_clock("Running init code")
+ 
+-        renpy.pyanalysis.load_cache()
+-        log_clock("Loading analysis data")
++        if not renpy.vita:
++            renpy.pyanalysis.load_cache()
++        log_clock("Loading analysis data", mem=False)
+ 
+         # Analyze the script and compile ATL.
++        renpy.atl.vita_lazy_analysis = renpy.vita
+         renpy.game.script.analyze()
+-        renpy.atl.compile_all()
++        renpy.atl.vita_lazy_analysis = False
++        log_clock("Analyze script")
++
++        if renpy.vita:
++            # Transforms are compiled when they are first shown.
++            renpy.display.log.write("%d transforms left to compile later.", len(renpy.atl.compile_queue))
++            renpy.atl.compile_queue = []
++        else:
++            renpy.atl.compile_all()
++
+         log_clock("Analyze and compile ATL")
+ 
+         renpy.savelocation.init()
+@@ -567,7 +621,12 @@
+         # Init the keymap.
+         renpy.display.behavior.init_keymap()
+ 
+-        gc.collect(2)
++        if renpy.vita:
++            # The script never goes away, so collections can skip it. A full
++            # collection here takes seconds, and frees nothing.
++            gc.freeze()
++        else:
++            gc.collect(2)
+ 
+         if gc.garbage:
+             del gc.garbage[:]
+@@ -597,7 +656,7 @@
+ 
+         # Init translation.
+         renpy.translation.init_translation()
+-        log_clock("Init translation")
++        log_clock("Init translation", mem=False)
+ 
+         # Start things running.
+         restart = None
+--- a/renpy/persistent.py
++++ b/renpy/persistent.py
+@@ -608,6 +608,8 @@
+ 
+     elif renpy.macintosh:
+         files = [os.path.expanduser("~/.renpy/persistent"), os.path.expanduser("~/Library/RenPy/persistent")]
++    elif renpy.vita:
++        files = ["ux0:/Ren'Py Data/persistent"]
+     else:
+         files = [os.path.expanduser("~/.renpy/persistent")]
+ 
+--- a/renpy/python.py
++++ b/renpy/python.py
+@@ -1037,7 +1037,7 @@
+     return False
+ 
+ 
+-def py_compile(source, mode, filename="<none>", lineno=1, ast_node=False, cache=True, py=None, hashcode=None, column=0):
++def py_compile(source, mode, filename="<none>", lineno=1, ast_node=False, cache=False, py=None, hashcode=None, column=0):
+     """
+     Compiles the given source code using the supplied codegenerator.
+     Lists, List Comprehensions, and Dictionaries are wrapped when
+@@ -1272,6 +1272,10 @@
+     exec(py_compile(source, "exec"), store, locals)
+ 
+ 
++# A small cache of compiled expressions. The full cache takes too much memory.
++vita_eval_cache = {}
++
++
+ def py_eval_bytecode(bytecode, globals=None, locals=None):  # @ReservedAssignment
+     if bytecode.__class__ is tuple:
+         return bytecode[1]
+@@ -1287,7 +1291,21 @@
+ 
+ def py_eval(code, globals=None, locals=None):  # @ReservedAssignment
+     if isinstance(code, str):
+-        code = py_compile(code, "eval")
++        if renpy.vita:
++            key = (str(code), getattr(code, "filename", None))
++            rv = vita_eval_cache.get(key, None)
++
++            if rv is None:
++                rv = py_compile(code, "eval")
++
++                if len(vita_eval_cache) >= 3000:
++                    vita_eval_cache.clear()
++
++                vita_eval_cache[key] = rv
++
++            code = rv
++        else:
++            code = py_compile(code, "eval")
+ 
+     return py_eval_bytecode(code, globals, locals)
+ 
+--- a/renpy/savelocation.py
++++ b/renpy/savelocation.py
+@@ -662,7 +662,7 @@
+             pass
+ 
+         with scan_thread_condition:
+-            scan_thread_condition.wait(5.0)
++            scan_thread_condition.wait(20.0)
+ 
+ 
+ def quit():  # @ReservedAssignment
+--- a/renpy/script.py
++++ b/renpy/script.py
+@@ -27,7 +27,9 @@
+ import __future__
+ import collections
+ import pickletools
++import gc
+ import hashlib
++import marshal
+ import os
+ import difflib
+ import time
+@@ -107,6 +109,54 @@
+     return rv
+ 
+ 
++# Where the time goes while the script is loading.
++_tbt = collections.defaultdict(float)
++
++
++def _tb(msg):
++    if not renpy.log.vita_debug():
++        return
++
++    # Vita timing instrumentation (temporary).
++    try:
++        mem = ""
++        try:
++            import tbmem
++            arena, uord, user, cdram, phycont = tbmem.info()
++            mem = " | heap=%.1f/%.1fMB user=%.1fMB cdram=%.1fMB" % (
++                uord / 1048576.0, arena / 1048576.0, user / 1048576.0, cdram / 1048576.0)
++        except Exception:
++            pass
++        with open("ux0:app/TINYBUNNY/TBdebug.txt", "a", encoding="utf-8") as f:
++            f.write("%f sl %s%s\n" % (time.time(), msg, mem))
++    except Exception:
++        pass
++
++
++# The files in each directory that contains scripts. Listing a directory once is
++# much faster than looking for each file on the Vita.
++vita_listings = {}
++
++
++def vita_exists(fn):
++    if not renpy.vita:
++        return os.path.exists(fn)
++
++    dn, _, base = fn.rpartition("/")
++
++    files = vita_listings.get(dn, None)
++
++    if files is None:
++        try:
++            files = {i.lower() for i in os.listdir(dn)}
++        except Exception:
++            return os.path.exists(fn)
++
++        vita_listings[dn] = files
++
++    return base.lower() in files
++
++
+ class Script(object):
+     """
+     This class represents a Ren'Py script, which is parsed out of a
+@@ -401,6 +451,14 @@
+         count = 0
+         skipped = 0
+ 
++        _tb("load_script start, %d files" % len(script_files))
++        _sl0 = time.time()
++
++        if renpy.vita:
++            # Unpickling makes no garbage.
++            gc.disable()
++            vita_listings.clear()
++
+         for fn, dir in script_files:  # @ReservedAssignment
+             count += 1
+             renpy.display.presplash.progress("Loading script...", count, len(script_files))
+@@ -418,18 +476,31 @@
+ 
+             self.loaded_scripts.add((fn, dir))
+ 
++            _f0 = time.time()
+             self.load_appropriate_file(".rpyc", ["_ren.py", ".rpy"], dir, fn, initcode)
++            if time.time() - _f0 > 0.5 or count % 50 == 0:
++                _tb("%d/%d %s | %s +%.2fs cum=%.2fs" % (count, len(script_files), dir, fn, time.time() - _f0, time.time() - _sl0))
++
++        if renpy.vita:
++            gc.enable()
++
++        _tb("loop done, skipped=%d cum=%.2fs" % (skipped, time.time() - _sl0))
+ 
+         if skipped:
+             renpy.display.log.write("{} script files skipped.".format(skipped))
+ 
++        renpy.display.log.write("Script time: %s", ", ".join("%s=%.1fs" % i for i in sorted(_tbt.items())))
++
+         initcode.sort(key=lambda i: i[0])
+ 
+         self.initcode.extend(initcode)
+ 
++        _tb("chain_translates...")
+         self.translator.chain_translates()
+ 
++        _tb("compress...")
+         self.compress()
++        _tb("load_script done cum=%.2fs" % (time.time() - _sl0))
+ 
+         return initcode
+ 
+@@ -603,6 +674,8 @@
+         # Take the translations.
+         self.translator.take_translates(all_stmts)
+ 
++        cache_name = filename
++
+         # Fix the filename for a renamed .rpyc file.
+         if filename is not None:
+             filename = renpy.lexer.elide_filename(filename)
+@@ -665,7 +738,9 @@
+                         )
+                     )
+ 
+-        self.update_bytecode()
++        _t = time.time()
++        self.update_bytecode(cache_name)
++        _tbt["python"] += time.time() - _t
+ 
+         for node in all_stmts:
+             name = node.name
+@@ -869,11 +944,15 @@
+                 with renpy.loader.load(fn, tl=False) as f:
+                     for slot in [2, 1]:
+                         try:
++                            _t = time.time()
+                             bindata = self.read_rpyc_data(f, slot)
++                            _tbt["read"] += time.time() - _t
+ 
+                             if bindata:
+                                 try:
++                                    _t = time.time()
+                                     data, stmts = loads(bindata)
++                                    _tbt["unpickle"] += time.time() - _t
+                                 except Exception as e:
+                                     print(f"Failed to load {fn}: {e}")
+                                     raise
+@@ -920,6 +999,12 @@
+ 
+             renpy.parser.deferred_parse_errors = old_deferred_parse_errors
+ 
++    def vita_is_newer(self, rpycfn, rpyfn):
++        try:
++            return os.stat(rpycfn).st_mtime > os.stat(rpyfn).st_mtime
++        except Exception:
++            return False
++
+     def load_appropriate_file(self, compiled, source_extensions, dir, fn, initcode):  # @ReservedAssignment
+         data = None
+ 
+@@ -955,7 +1040,7 @@
+ 
+                 renpy.loader.add_auto(rpyfn)
+ 
+-                if os.path.exists(rpyfn):
++                if vita_exists(rpyfn):
+                     rpyfns.append((source, rpyfn))
+ 
+             if len(rpyfns) > 1:
+@@ -965,14 +1050,17 @@
+             elif rpyfns:
+                 source, rpyfn = rpyfns[0]
+ 
+-                with open(rpyfn, "rb") as f:
+-                    rpydigest = hashlib.md5(f.read() + RPYC_MAGIC).digest()
++                if renpy.vita and self.vita_is_newer(rpycfn, rpyfn):
++                    rpydigest = None
++                else:
++                    with open(rpyfn, "rb") as f:
++                        rpydigest = hashlib.md5(f.read() + RPYC_MAGIC).digest()
+             else:
+                 source = source_extensions[-1]
+                 rpyfn = dir + "/" + fn + source_extensions[-1]
+ 
+             try:
+-                if os.path.exists(rpycfn):
++                if vita_exists(rpycfn):
+                     with open(rpycfn, "rb") as f:
+                         f.seek(-hashlib.md5().digest_size, 2)
+                         rpycdigest = f.read(hashlib.md5().digest_size)
+@@ -981,9 +1069,13 @@
+             except Exception:
+                 rpycdigest = None
+ 
++            if rpyfns and rpydigest is None:
++                # The compiled file is newer, so it's used without reading the source.
++                rpydigest = rpycdigest
++
+             digest = None
+ 
+-            if os.path.exists(rpyfn) and os.path.exists(rpycfn):
++            if vita_exists(rpyfn) and vita_exists(rpycfn):
+                 # Are we forcing a compile?
+                 force_compile = renpy.game.args.compile  # type: ignore
+ 
+@@ -1012,13 +1104,13 @@
+ 
+                 digest = rpydigest
+ 
+-            elif os.path.exists(rpycfn):
++            elif vita_exists(rpycfn):
+                 lastfn = rpycfn
+                 data, stmts = self.load_file(dir, fn + compiled)
+ 
+                 digest = rpycdigest
+ 
+-            elif os.path.exists(rpyfn):
++            elif vita_exists(rpyfn):
+                 lastfn = rpyfn
+                 data, stmts = self.load_file(dir, fn + source)
+ 
+@@ -1039,7 +1131,9 @@
+                 + " does not share a key with at least one .rpyc file. To fix, delete all .rpyc files, or rerun Ren'Py with the --lock option."
+             )
+ 
++        _t = time.time()
+         self.finish_load(stmts, initcode, filename=lastfn)  # type: ignore
++        _tbt["finish"] += time.time() - _t
+ 
+         self.digest.update(digest)  # type: ignore
+ 
+@@ -1061,23 +1155,103 @@
+         except Exception:
+             pass
+ 
+-    def update_bytecode(self):
++    def vita_bytecode_key(self, i):
++        return (
++            int(i.hashcode),
++            int(i.linenumber),
++            str(i.filename),
++            str(i.mode),
++            int(i.py),
++            int(i.col_offset),
++            int(renpy.python.file_compiler_flags.get(i.filename, 0)),
++            bool(renpy.config.future_annotations),
++        )
++
++    def vita_load_bytecode(self, fn):
+         """
+-        Compiles the PyCode objects in self.all_pycode, updating the
+-        cache. Clears out self.all_pycode.
++        Fills self.all_pycode from the file `fn`, written by a previous run.
++        Returns True if everything in it matched.
+         """
+ 
+-        renpy.python.compile_warnings = []
++        try:
++            with open(fn, "rb") as f:
++                data = f.read()
++
++            if struct.unpack("<I", data[:4])[0] != zlib.crc32(data[4:]):
++                return False
++
++            magic, keys, codes = marshal.loads(data[4:])
++
++            if magic != PYC_MAGIC or len(codes) != len(self.all_pycode):
++                return False
++
++            for i, key in zip(self.all_pycode, keys):
++                if self.vita_bytecode_key(i) != key:
++                    return False
++
++            for i, code in zip(self.all_pycode, codes):
++                i.bytecode = code
++
++            return True
++
++        except Exception:
++            return False
++
++    def vita_save_bytecode(self, fn):
++        try:
++            data = marshal.dumps((
++                PYC_MAGIC,
++                [self.vita_bytecode_key(i) for i in self.all_pycode],
++                [i.bytecode for i in self.all_pycode],
++            ))
+ 
+-        for i in self.all_pyexpr:
+             try:
+-                renpy.python.py_compile(i, "eval")
+-            except Exception:
++                os.mkdir(os.path.dirname(fn))
++            except OSError:
+                 pass
+ 
+-        if not renpy.game.args.lint:
++            with open(fn, "wb") as f:
++                f.write(struct.pack("<I", zlib.crc32(data)))
++                f.write(data)
++
++        except Exception as e:
++            renpy.display.log.write("Bytecode of %s not saved: %r", fn, e)
++
++    def update_bytecode(self, cache_name=None):
++        """
++        Compiles the PyCode objects in self.all_pycode, updating the
++        cache. Clears out self.all_pycode.
++        """
++
++        renpy.python.compile_warnings = []
++
++        # With cache=False the result of compiling PyExprs is thrown away
++        # (it only ever warmed the bytecode cache), so skip the work unless
++        # lint needs it.
++        if renpy.game.args.lint:
++            for i in self.all_pyexpr:
++                try:
++                    renpy.python.py_compile(i, "eval")
++                except Exception:
++                    pass
++        else:
+             self.all_pyexpr = []
+ 
++        # On the Vita, the compiled Python of each script file is kept in a file
++        # of its own, as compiling it takes most of the loading time.
++        cache_fn = None
++
++        if renpy.vita and cache_name and self.all_pycode and not renpy.game.args.lint:
++            cache_fn = "{}/cache/bc/{}.bin".format(
++                renpy.config.gamedir, cache_name.replace(":", "_").replace("/", "_").replace("\\", "_"))
++
++            if self.vita_load_bytecode(cache_fn):
++                _tbt["files from cache"] += 1
++                self.all_pycode = []
++                return
++
++            _tbt["files compiled"] += 1
++
+         # Update all of the PyCode objects in the system with the loaded
+         # bytecode.
+ 
+@@ -1118,6 +1292,9 @@
+             finally:
+                 renpy.game.exception_info = old_ei
+ 
++        if cache_fn is not None:
++            self.vita_save_bytecode(cache_fn)
++
+         if not renpy.game.args.lint:
+             self.all_pycode = []
+ 
+--- a/renpy/sl2/slast.py
++++ b/renpy/sl2/slast.py
+@@ -2019,6 +2019,9 @@
+                 self.constant = NOT_CONST
+                 return
+ 
++            if renpy.vita:
++                target.ast.prepare_screen()
++
+             if const:
+                 self.ast = target.ast.const_ast
+             else:
+@@ -2049,6 +2052,9 @@
+             if target is None:
+                 raise renpy.display.screen.ScreenNotFound(target_name)
+ 
++            if renpy.vita:
++                target.ast.prepare_screen()
++
+             ast = target.ast.not_const_ast
+ 
+             id_prefix = "_use_expression"
+@@ -2301,6 +2307,9 @@
+             else:
+                 return
+ 
++        if renpy.vita:
++            target.ast.prepare_screen()
++
+         if self.variable is not None:
+             self.constant = NOT_CONST
+             analysis.mark_not_constant(self.variable)
+@@ -2595,6 +2604,25 @@
+         if self.prepared:
+             return
+ 
++        if renpy.vita:
++            # Here, this can be called while a screen that uses this one is
++            # being prepared. The flag is set first, in case they form a loop.
++            self.prepared = True
++
++            old_predicting = renpy.display.predict.predicting
++            renpy.display.predict.predicting = True
++
++            try:
++                self.prepare_screen_core()
++            except Exception:
++                self.prepared = False
++                raise
++            finally:
++                renpy.display.predict.predicting = old_predicting
++        else:
++            self.prepare_screen_core()
++
++    def prepare_screen_core(self):
+         self.analyze_screen()
+ 
+         # This version ensures we're not using the cache from an old
+--- a/renpy/uguu/gl.pyx
++++ b/renpy/uguu/gl.pyx
+@@ -1,5 +1,15 @@
+ from sdl2 cimport SDL_GL_GetProcAddress, SDL_GetError
+ 
++cdef extern from *:
++    """
++    #ifdef __vita__
++    void *tb_gl_static(const char *name);
++    #else
++    #define tb_gl_static(name) NULL
++    #endif
++    """
++    void *tb_gl_static(const char *name)
++
+ found_functions = set()
+ 
+ cdef void *find_gl_command(names):
+@@ -14,6 +24,14 @@
+             return rv
+ 
+     import renpy
++
++    rv = tb_gl_static(names[0])
++
++    if rv != NULL:
++        found_functions.add(names[0].decode("utf-8"))
++        renpy.display.log.write("UGUU uses the linked {}".format(names[0]))
++        return rv
++
+     renpy.display.log.write("UGUU couldn't find {}: {}".format(names[0], SDL_GetError()))
+ 
+     return NULL
+--- a/renpy/vc_version.py
++++ b/renpy/vc_version.py
+@@ -0,0 +1,4 @@
++official = True
++nightly = False
++version_name = "8.4.0"
++version = "8.4.0.0"
+\ No newline at end of file
+--- a/src/libhydrogen/impl/random.h
++++ b/src/libhydrogen/impl/random.h
+@@ -19,7 +19,7 @@
+ # include "random/wasi.h"
+ #elif defined(__linux__) && defined(__KERNEL__)
+ # include "random/linux_kernel.h"
+-#elif defined(__unix__)
++#elif defined(__unix__) || defined(__vita__)
+ # include "random/unix.h"
+ #elif defined(TARGET_LIKE_MBED)
+ # include "random/mbed.h"
+--- a/src/libhydrogen/impl/random/unix.h
++++ b/src/libhydrogen/impl/random/unix.h
+@@ -4,6 +4,7 @@
+ #include <poll.h>
+ #endif
+ #include <sys/types.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #ifdef __linux__
+@@ -70,7 +71,29 @@
+     do {
+         fd = open("/dev/urandom", O_RDONLY);
+         if (fd == -1 && errno != EINTR) {
++#ifdef __vita__
++            /* Vita has no /dev/urandom: seed from the wall clock
++             * (plus a counter, so repeated launches differ). */
++            {
++                static uint64_t launch = 0;
++                uint64_t       seed   = (uint64_t) time(NULL) * 2654435761ULL
++                                        + launch++;
++                int            i;
++
++                for (i = 0; i < (int) sizeof(tmp); i++) {
++                    seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
++                    seed ^= seed >> 33;
++                    seed ^= seed << 17;
++                    tmp[i] = (uint8_t) (seed >> 24);
++                }
++                memcpy(hydro_random_context.state, tmp, gimli_BLOCKBYTES);
++                memcpy(&hydro_random_context.counter, tmp + gimli_BLOCKBYTES, 8);
++                hydro_memzero(tmp, sizeof tmp);
++                return 0;
++            }
++#else
+             return -1;
++#endif
+         }
+     } while (fd == -1);
+     if (hydro_random_safe_read(fd, tmp, sizeof tmp) == (ssize_t) sizeof tmp) {
+--- a/src/renpysound_core.c
++++ b/src/renpysound_core.c
+@@ -610,8 +610,12 @@
+     }
+ 
+     if (c >= num_channels) {
++        /* The audio thread walks this array, so it must not move meanwhile. */
++        LOCK_AUDIO();
++
+         struct Channel *extended_channels = realloc(channels, sizeof(struct Channel) * (c + 1));
+         if (extended_channels == NULL) {
++            UNLOCK_AUDIO();
+             error(RPS_ERROR);
+             error_msg = "Unable to allocate additional channels.";
+             return -1;
+@@ -632,6 +636,7 @@
+         }
+ 
+         num_channels = c + 1;
++        UNLOCK_AUDIO();
+     }
+ 
+     return 0;

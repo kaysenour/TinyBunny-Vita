@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="utf-8"?>
+<livearea style="ad0" format-ver="01.00" content-rev="1"><livearea-background><image>ql-bg0.png</image></livearea-background><frame id="frame1"><liveitem><image align="center" valign="center" width="426" height="210" x="0" y="128" origin="frame">ql-frame1.png</image><target>psla:eboot</target></liveitem></frame></livearea>
